@@ -51,53 +51,68 @@ const DEFAULT_STEPS = [
 ];
 
 // ================= 1. 현장(프로젝트) · 미팅 · 도면 관리 =================
-router.get('/sites', (req, res) => {
-  const db = getDb();
-  const conds = ['1=1'];
-  const params = [];
-  if (req.query.entity_id && req.query.entity_id !== 'all') {
-    conds.push('s.entity_id = ?');
-    params.push(Number(req.query.entity_id));
-  }
-  if (req.query.stage && req.query.stage !== 'all') {
-    conds.push('s.stage = ?');
-    params.push(req.query.stage);
-  }
-  if (req.query.q) {
-    conds.push('(s.name LIKE ? OR s.project_name LIKE ? OR s.client_name LIKE ? OR s.contact_name LIKE ? OR s.address LIKE ? OR s.manager_name LIKE ? OR s.subcontractor_name LIKE ? OR p.name LIKE ?)');
-    const like = `%${req.query.q}%`;
-    params.push(like, like, like, like, like, like, like, like);
-  }
+function parsePositiveInt(val) {
+  if (val === undefined || val === null || val === '' || val === 'all') return null;
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
 
-  const rows = db.prepare(`
-    SELECT s.*, e.name as entity_name, e.color_badge, p.name as partner_name,
-      (SELECT COUNT(*) FROM estimates est WHERE est.site_id = s.id) as estimate_count,
-      (SELECT id FROM estimates est WHERE est.site_id = s.id AND est.status = 'final_confirmed' AND est.estimate_type != 'additional' LIMIT 1) as final_estimate_id,
-      (SELECT id FROM contracts c WHERE c.site_id = s.id AND c.status != 'cancelled' ORDER BY c.id DESC LIMIT 1) as contract_id,
-      (SELECT total_contract_amount FROM contracts c WHERE c.site_id = s.id AND c.status != 'cancelled' ORDER BY c.id DESC LIMIT 1) as contract_amount,
-      (SELECT COALESCE(SUM(total_amount - paid_amount), 0) FROM billing_schedules b WHERE b.site_id = s.id) as receivable,
-      (SELECT COUNT(*) FROM claims cl WHERE cl.site_id = s.id) as claim_count,
-      (SELECT COUNT(*) FROM claims cl WHERE cl.site_id = s.id AND cl.status IN ('received','in_progress')) as open_claim_count
-    FROM sites s
-    JOIN business_entities e ON e.id = s.entity_id
-    LEFT JOIN partners p ON p.id = s.client_partner_id
-    WHERE ${conds.join(' AND ')}
-    ORDER BY s.id DESC
-  `).all(...params);
-  res.json(rows);
-});
+function resolveValidPartnerId(db, rawId) {
+  const pid = parsePositiveInt(rawId);
+  if (!pid) return null;
+  const found = db.prepare('SELECT id FROM partners WHERE id = ?').get(pid);
+  return found ? pid : null;
+}
 
-router.get('/sites/:id', (req, res) => {
-  const db = getDb();
-  const id = Number(req.params.id);
+function resolveValidUserId(db, rawId) {
+  const uid = parsePositiveInt(rawId);
+  if (!uid) return null;
+  const found = db.prepare('SELECT id FROM users WHERE id = ?').get(uid);
+  return found ? uid : null;
+}
+
+function resolveOrEnsureEntity(db, requestedEntityId) {
+  const reqId = parsePositiveInt(requestedEntityId);
+  if (reqId) {
+    const exact = db.prepare('SELECT * FROM business_entities WHERE id = ? AND is_active = 1').get(reqId);
+    if (exact) return { entity: exact, autoCreated: false };
+    const anyMatch = db.prepare('SELECT * FROM business_entities WHERE id = ?').get(reqId);
+    if (anyMatch) return { entity: anyMatch, autoCreated: false };
+  }
+  const firstActive = db.prepare('SELECT * FROM business_entities WHERE is_active = 1 ORDER BY id ASC LIMIT 1').get();
+  if (firstActive) return { entity: firstActive, autoCreated: false };
+
+  // 웹 최초 접속 시 사업자가 아직 미등록이어도 현장 등록이 바로 되도록 기본 사업자 자동 생성 (설정에서 언제든 수정 가능)
+  const ins = db.prepare(`
+    INSERT INTO business_entities (
+      name, entity_type, biz_no, ceo_name, address, phone,
+      doc_prefix, color_badge, vat_cycle, is_active
+    ) VALUES (?, 'corporation', '', '', '', '', 'SITE', '#2563eb', 'quarterly', 1)
+  `).run('기본 사업자');
+  const newEntityId = Number(ins.lastInsertRowid);
+  try {
+    db.prepare(`INSERT INTO bank_accounts (entity_id, account_type, name, bank_name) VALUES (?, 'bank', '기본 주거래 통장', '')`).run(newEntityId);
+    const users = db.prepare('SELECT id, role, can_view_cost, can_view_finance FROM users').all();
+    const insP = db.prepare('INSERT OR IGNORE INTO user_entity_permissions (user_id, entity_id, can_access, can_view_cost, can_view_finance) VALUES (?, ?, 1, ?, ?)');
+    for (const u of users) {
+      insP.run(u.id, newEntityId, u.role === 'admin' ? 1 : u.can_view_cost, u.role === 'admin' ? 1 : u.can_view_finance);
+    }
+  } catch (err) {
+    console.warn('[HVAC ERP] 기본 사업자 보조 데이터 초기화 경고:', err.message);
+  }
+  const created = db.prepare('SELECT * FROM business_entities WHERE id = ?').get(newEntityId);
+  return { entity: created, autoCreated: true };
+}
+
+function loadSiteFull(db, id) {
   const site = db.prepare(`
-    SELECT s.*, e.name as entity_name, e.color_badge, p.name as partner_name
+    SELECT s.*, COALESCE(e.name, '기본 사업자') as entity_name, COALESCE(e.color_badge, '#2563eb') as color_badge, p.name as partner_name
     FROM sites s
-    JOIN business_entities e ON e.id = s.entity_id
+    LEFT JOIN business_entities e ON e.id = s.entity_id
     LEFT JOIN partners p ON p.id = s.client_partner_id
     WHERE s.id = ?
   `).get(id);
-  if (!site) return res.status(404).json({ error: '현장을 찾을 수 없습니다.' });
+  if (!site) return null;
 
   const meetings = db.prepare('SELECT * FROM site_meetings WHERE site_id = ? ORDER BY meeting_date DESC, id DESC').all(id);
   const drawings = db.prepare('SELECT * FROM site_drawings WHERE site_id = ? ORDER BY id DESC').all(id);
@@ -109,56 +124,157 @@ router.get('/sites/:id', (req, res) => {
   const receipts = db.prepare('SELECT * FROM receipt_uploads WHERE site_id = ? ORDER BY receipt_date DESC, id DESC').all(id);
   const claims = db.prepare('SELECT * FROM claims WHERE site_id = ? ORDER BY id DESC').all(id);
 
-  res.json({ ...site, meetings, drawings, estimates, contracts, tasks, schedules, receipts, claims });
+  return { ...site, meetings, drawings, estimates, contracts, tasks, schedules, receipts, claims };
+}
+
+router.get('/sites', (req, res) => {
+  const db = getDb();
+  const conds = ['1=1'];
+  const params = [];
+  const entityIdFilter = parsePositiveInt(req.query.entity_id);
+  if (entityIdFilter) {
+    conds.push('s.entity_id = ?');
+    params.push(entityIdFilter);
+  }
+  if (req.query.stage && req.query.stage !== 'all') {
+    conds.push('s.stage = ?');
+    params.push(req.query.stage);
+  }
+  if (req.query.q) {
+    conds.push('(s.name LIKE ? OR s.project_name LIKE ? OR s.client_name LIKE ? OR s.contact_name LIKE ? OR s.address LIKE ? OR s.manager_name LIKE ? OR s.subcontractor_name LIKE ? OR s.notes LIKE ? OR p.name LIKE ?)');
+    const like = `%${req.query.q}%`;
+    params.push(like, like, like, like, like, like, like, like, like);
+  }
+
+  const rows = db.prepare(`
+    SELECT s.*, COALESCE(e.name, '기본 사업자') as entity_name, COALESCE(e.color_badge, '#2563eb') as color_badge, p.name as partner_name,
+      (SELECT COUNT(*) FROM estimates est WHERE est.site_id = s.id) as estimate_count,
+      (SELECT id FROM estimates est WHERE est.site_id = s.id AND est.status = 'final_confirmed' AND est.estimate_type != 'additional' LIMIT 1) as final_estimate_id,
+      (SELECT id FROM contracts c WHERE c.site_id = s.id AND c.status != 'cancelled' ORDER BY c.id DESC LIMIT 1) as contract_id,
+      (SELECT total_contract_amount FROM contracts c WHERE c.site_id = s.id AND c.status != 'cancelled' ORDER BY c.id DESC LIMIT 1) as contract_amount,
+      (SELECT COALESCE(SUM(total_amount - paid_amount), 0) FROM billing_schedules b WHERE b.site_id = s.id) as receivable,
+      (SELECT COUNT(*) FROM claims cl WHERE cl.site_id = s.id) as claim_count,
+      (SELECT COUNT(*) FROM claims cl WHERE cl.site_id = s.id AND cl.status IN ('received','in_progress')) as open_claim_count
+    FROM sites s
+    LEFT JOIN business_entities e ON e.id = s.entity_id
+    LEFT JOIN partners p ON p.id = s.client_partner_id
+    WHERE ${conds.join(' AND ')}
+    ORDER BY s.id DESC
+  `).all(...params);
+  res.json(rows);
+});
+
+router.get('/sites/:id', (req, res) => {
+  const db = getDb();
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: '유효하지 않은 현장 ID입니다.' });
+  const full = loadSiteFull(db, id);
+  if (!full) return res.status(404).json({ error: '현장을 찾을 수 없습니다.' });
+  res.json(full);
 });
 
 router.post('/sites', (req, res) => {
   const db = getDb();
   const b = req.body || {};
-  if (!b.entity_id || !b.name) return res.status(400).json({ error: '사업자(entity_id)와 현장명(name)은 필수입니다.' });
-  const entity = db.prepare('SELECT * FROM business_entities WHERE id = ?').get(Number(b.entity_id));
+  const siteName = String(b.name || '').trim();
+  if (!siteName) return res.status(400).json({ error: '현장명(name)은 필수입니다.' });
+
+  const { entity, autoCreated } = resolveOrEnsureEntity(db, b.entity_id);
   if (!entity) return res.status(404).json({ error: '사업자를 찾을 수 없습니다.' });
+
+  const clientPartnerId = resolveValidPartnerId(db, b.client_partner_id);
+  const managerUserId = resolveValidUserId(db, b.manager_user_id ?? req.user?.id);
+  const projectName = String(b.project_name || '').trim() || siteName;
 
   const seq = db.prepare('SELECT COUNT(*) + 1 as n FROM sites WHERE entity_id = ?').get(entity.id).n;
   const siteCode = `${entity.doc_prefix || 'S'}-${new Date().getFullYear()}-${String(seq).padStart(3, '0')}`;
 
-  const r = db.prepare(`
-    INSERT INTO sites (
-      entity_id, site_code, project_name, name, client_partner_id, client_name,
-      contact_name, contact_phone, address, building_type, stage, manager_user_id,
-      manager_name, subcontractor_name, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    entity.id, siteCode, b.project_name || b.name, b.name, b.client_partner_id || null, b.client_name || '',
-    b.contact_name || '', b.contact_phone || '', b.address || '',
-    b.building_type || '', b.stage || 'meeting', b.manager_user_id || req.user?.id || null,
-    b.manager_name || req.user?.name || '', b.subcontractor_name || '', b.notes || ''
-  );
-  const siteId = Number(r.lastInsertRowid);
+  db.exec('BEGIN');
+  let siteId;
+  try {
+    const r = db.prepare(`
+      INSERT INTO sites (
+        entity_id, site_code, project_name, name, client_partner_id, client_name,
+        contact_name, contact_phone, address, building_type, stage, manager_user_id,
+        manager_name, subcontractor_name, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      entity.id,
+      siteCode,
+      projectName,
+      siteName,
+      clientPartnerId,
+      String(b.client_name || '').trim(),
+      String(b.contact_name || '').trim(),
+      String(b.contact_phone || '').trim(),
+      String(b.address || '').trim(),
+      String(b.building_type || '').trim(),
+      String(b.stage || 'meeting').trim() || 'meeting',
+      managerUserId,
+      String(b.manager_name ?? req.user?.name ?? '').trim(),
+      String(b.subcontractor_name || '').trim(),
+      String(b.notes || '')
+    );
+    siteId = Number(r.lastInsertRowid);
 
-  // 기본 6단계 시공 공정 체크리스트 자동 초기화
-  const insStep = db.prepare('INSERT INTO construction_tasks (site_id, step_key, step_label, sort_order) VALUES (?, ?, ?, ?)');
-  DEFAULT_STEPS.forEach(([k, label], idx) => insStep.run(siteId, k, label, idx + 1));
+    // 기본 6단계 시공 공정 체크리스트 자동 초기화
+    const insStep = db.prepare('INSERT INTO construction_tasks (site_id, step_key, step_label, sort_order) VALUES (?, ?, ?, ?)');
+    DEFAULT_STEPS.forEach(([k, label], idx) => insStep.run(siteId, k, label, idx + 1));
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    return res.status(500).json({ error: `현장 등록 중 오류가 발생했습니다: ${err.message}` });
+  }
 
-  res.status(201).json(db.prepare('SELECT * FROM sites WHERE id = ?').get(siteId));
+  const created = loadSiteFull(db, siteId);
+  res.status(201).json({ ...created, entity_auto_created: autoCreated });
 });
 
 router.patch('/sites/:id', (req, res) => {
   const db = getDb();
-  const id = Number(req.params.id);
+  const id = parsePositiveInt(req.params.id);
+  if (!id) return res.status(400).json({ error: '유효하지 않은 현장 ID입니다.' });
   const ex = db.prepare('SELECT * FROM sites WHERE id = ?').get(id);
   if (!ex) return res.status(404).json({ error: '현장을 찾을 수 없습니다.' });
+
   const b = req.body || {};
-  const fields = ['project_name', 'name', 'client_partner_id', 'client_name', 'contact_name', 'contact_phone', 'address', 'building_type', 'stage', 'manager_user_id', 'manager_name', 'subcontractor_name', 'notes'];
+  if (b.name !== undefined && !String(b.name).trim()) {
+    return res.status(400).json({ error: '현장명은 비워둘 수 없습니다.' });
+  }
+
   const sets = [];
   const vals = [];
-  for (const f of fields) {
-    if (b[f] !== undefined) { sets.push(`${f} = ?`); vals.push(b[f]); }
+  const pushField = (col, val) => {
+    sets.push(`${col} = ?`);
+    vals.push(val);
+  };
+
+  if (b.entity_id !== undefined) {
+    const eid = parsePositiveInt(b.entity_id);
+    if (eid) {
+      const ent = db.prepare('SELECT id FROM business_entities WHERE id = ?').get(eid);
+      if (ent) pushField('entity_id', eid);
+    }
   }
+  if (b.client_partner_id !== undefined) {
+    pushField('client_partner_id', resolveValidPartnerId(db, b.client_partner_id));
+  }
+  if (b.manager_user_id !== undefined) {
+    pushField('manager_user_id', resolveValidUserId(db, b.manager_user_id));
+  }
+
+  const textFields = ['project_name', 'name', 'client_name', 'contact_name', 'contact_phone', 'address', 'building_type', 'stage', 'manager_name', 'subcontractor_name', 'notes'];
+  for (const f of textFields) {
+    if (b[f] !== undefined) {
+      const v = b[f] === null ? '' : String(b[f]);
+      pushField(f, f === 'notes' ? v : v.trim());
+    }
+  }
+
   sets.push("updated_at = datetime('now','localtime')");
   vals.push(id);
   db.prepare(`UPDATE sites SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
-  res.json(db.prepare('SELECT * FROM sites WHERE id = ?').get(id));
+  res.json(loadSiteFull(db, id));
 });
 
 // ★ 현장 삭제 (연결된 계약·견적·수금·비용·일정·크레임 등 안전하게 정리 후 삭제)
@@ -196,18 +312,55 @@ router.post('/sites/:id/meetings', (req, res) => {
   const site = db.prepare('SELECT * FROM sites WHERE id = ?').get(siteId);
   if (!site) return res.status(404).json({ error: '현장을 찾을 수 없습니다.' });
   const b = req.body || {};
-  if (!b.summary) return res.status(400).json({ error: '미팅 내용을 입력하세요.' });
+  const summary = String(b.summary || '').trim();
+  if (!summary) return res.status(400).json({ error: '미팅 내용을 입력하세요.' });
   const mDate = b.meeting_date || new Date().toISOString().slice(0, 10);
   const r = db.prepare('INSERT INTO site_meetings (site_id, meeting_date, attendees, summary, next_action, created_by) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(siteId, mDate, b.attendees || '', b.summary, b.next_action || '', req.user?.name || '관리자');
+    .run(siteId, mDate, String(b.attendees || '').trim(), summary, String(b.next_action || '').trim(), req.user?.name || '관리자');
 
   if (b.add_to_schedule !== false) {
     db.prepare(`
       INSERT INTO schedules (entity_id, site_id, category, title, description, start_at, end_at, all_day, status)
       VALUES (?, ?, 'meeting', ?, ?, ?, ?, 1, 'done')
-    `).run(site.entity_id, siteId, `[미팅] ${site.name}`, b.summary, mDate, mDate);
+    `).run(site.entity_id, siteId, `[미팅] ${site.name}`, summary, mDate, mDate);
   }
   res.status(201).json(db.prepare('SELECT * FROM site_meetings WHERE id = ?').get(r.lastInsertRowid));
+});
+
+// 현장 미팅 일지 수정
+router.patch('/sites/:id/meetings/:meetingId', (req, res) => {
+  const db = getDb();
+  const siteId = Number(req.params.id);
+  const meetingId = Number(req.params.meetingId);
+  const ex = db.prepare('SELECT * FROM site_meetings WHERE id = ? AND site_id = ?').get(meetingId, siteId);
+  if (!ex) return res.status(404).json({ error: '미팅 기록을 찾을 수 없습니다.' });
+  const b = req.body || {};
+  const nextSummary = b.summary !== undefined ? String(b.summary).trim() : ex.summary;
+  if (!nextSummary) return res.status(400).json({ error: '미팅 내용을 입력하세요.' });
+  db.prepare(`
+    UPDATE site_meetings
+    SET meeting_date = ?, attendees = ?, summary = ?, next_action = ?
+    WHERE id = ? AND site_id = ?
+  `).run(
+    b.meeting_date !== undefined ? String(b.meeting_date).trim() || ex.meeting_date : ex.meeting_date,
+    b.attendees !== undefined ? String(b.attendees).trim() : ex.attendees,
+    nextSummary,
+    b.next_action !== undefined ? String(b.next_action).trim() : ex.next_action,
+    meetingId,
+    siteId
+  );
+  res.json(db.prepare('SELECT * FROM site_meetings WHERE id = ?').get(meetingId));
+});
+
+// 현장 미팅 일지 삭제
+router.delete('/sites/:id/meetings/:meetingId', (req, res) => {
+  const db = getDb();
+  const siteId = Number(req.params.id);
+  const meetingId = Number(req.params.meetingId);
+  const ex = db.prepare('SELECT * FROM site_meetings WHERE id = ? AND site_id = ?').get(meetingId, siteId);
+  if (!ex) return res.status(404).json({ error: '미팅 기록을 찾을 수 없습니다.' });
+  db.prepare('DELETE FROM site_meetings WHERE id = ? AND site_id = ?').run(meetingId, siteId);
+  res.json({ ok: true, deleted_id: meetingId });
 });
 
 // 현장 도면 파일 버전 업로드
@@ -220,7 +373,7 @@ router.post('/sites/:id/drawings', drawingUpload.single('file'), (req, res) => {
 
   const cnt = db.prepare('SELECT COUNT(*) as c FROM site_drawings WHERE site_id = ?').get(siteId).c;
   const verLabel = req.body.version_label || `v${cnt + 1}`;
-  const origName = Buffer.from(req.file.originalname, 'latin1').toString('utf8');
+  const origName = decodeOriginalName(req.file.originalname || req.file.filename);
   const title = req.body.title || origName;
   const relPath = `/uploads/drawings/${req.file.filename}`;
 
@@ -233,6 +386,40 @@ router.post('/sites/:id/drawings', drawingUpload.single('file'), (req, res) => {
     db.prepare("UPDATE sites SET stage = 'drawing', updated_at = datetime('now','localtime') WHERE id = ?").run(siteId);
   }
   res.status(201).json(db.prepare('SELECT * FROM site_drawings WHERE id = ?').get(r.lastInsertRowid));
+});
+
+// 현장 도면 제목/메모 수정
+router.patch('/sites/:id/drawings/:drawingId', (req, res) => {
+  const db = getDb();
+  const siteId = Number(req.params.id);
+  const drawingId = Number(req.params.drawingId);
+  const ex = db.prepare('SELECT * FROM site_drawings WHERE id = ? AND site_id = ?').get(drawingId, siteId);
+  if (!ex) return res.status(404).json({ error: '도면을 찾을 수 없습니다.' });
+  const b = req.body || {};
+  db.prepare('UPDATE site_drawings SET version_label = ?, title = ?, notes = ? WHERE id = ? AND site_id = ?')
+    .run(
+      b.version_label !== undefined ? String(b.version_label).trim() || ex.version_label : ex.version_label,
+      b.title !== undefined ? String(b.title).trim() || ex.title : ex.title,
+      b.notes !== undefined ? String(b.notes) : ex.notes,
+      drawingId,
+      siteId
+    );
+  res.json(db.prepare('SELECT * FROM site_drawings WHERE id = ?').get(drawingId));
+});
+
+// 현장 도면 삭제
+router.delete('/sites/:id/drawings/:drawingId', (req, res) => {
+  const db = getDb();
+  const siteId = Number(req.params.id);
+  const drawingId = Number(req.params.drawingId);
+  const ex = db.prepare('SELECT * FROM site_drawings WHERE id = ? AND site_id = ?').get(drawingId, siteId);
+  if (!ex) return res.status(404).json({ error: '도면을 찾을 수 없습니다.' });
+  db.prepare('DELETE FROM site_drawings WHERE id = ? AND site_id = ?').run(drawingId, siteId);
+  if (ex.file_path && ex.file_path.startsWith('/uploads/drawings/')) {
+    const abs = path.join(UPLOADS_DIR, 'drawings', path.basename(ex.file_path));
+    try { if (fs.existsSync(abs)) fs.unlinkSync(abs); } catch {}
+  }
+  res.json({ ok: true, deleted_id: drawingId });
 });
 
 // 시공 공정 체크리스트 업데이트
