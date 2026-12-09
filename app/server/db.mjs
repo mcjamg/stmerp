@@ -133,6 +133,11 @@ export function initSchema(db) {
       expires_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS revoked_tokens (
+      token TEXT PRIMARY KEY,
+      revoked_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+    );
+
     -- 3. 거래처 & 자재/장비 매입처
     CREATE TABLE IF NOT EXISTS partners (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

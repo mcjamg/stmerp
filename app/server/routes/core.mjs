@@ -43,12 +43,46 @@ const stampUpload = multer({
 
 const AUTH_COOKIE_NAME = 'hvac_erp_token';
 const AUTH_FALLBACK_COOKIE_NAME = 'hvac_erp_tok';
-const AUTH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const AUTH_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const AUTH_TOKEN_SECRET = crypto
   .createHash('sha256')
   .update(process.env.ERP_AUTH_SECRET || process.env.SESSION_SECRET || 'hvac-erp::auth-token-secret::v1::2026')
   .digest();
 const revokedTokens = new Set();
+
+function isTokenRevoked(db, token) {
+  if (!token) return true;
+  if (revokedTokens.has(token)) return true;
+  try {
+    const row = db.prepare('SELECT 1 FROM revoked_tokens WHERE token = ?').get(token);
+    if (row) {
+      revokedTokens.add(token);
+      return true;
+    }
+  } catch {
+    // 무시
+  }
+  return false;
+}
+
+function revokeToken(db, token) {
+  if (!token) return;
+  revokedTokens.add(token);
+  if (revokedTokens.size > 5000) {
+    const oldest = revokedTokens.values().next().value;
+    if (oldest) revokedTokens.delete(oldest);
+  }
+  try {
+    db.prepare('INSERT OR IGNORE INTO revoked_tokens (token) VALUES (?)').run(token);
+  } catch {
+    // 무시
+  }
+  try {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  } catch {
+    // 무시
+  }
+}
 
 function signAuthToken(user) {
   const now = Date.now();
@@ -144,12 +178,11 @@ function isHttpsRequest(req) {
 }
 
 function setAuthCookie(req, res, token) {
-  const maxAge = Math.floor(AUTH_TTL_MS / 1000);
   const secure = isHttpsRequest(req);
+  // 브라우저/창 종료 시 만료되는 세션 쿠키로 발급 (로그아웃 또는 재접속 시 재로그인 필요)
   const httpOnlyParts = [
     `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
-    `Max-Age=${maxAge}`,
     'HttpOnly',
     'SameSite=Lax',
   ];
@@ -194,7 +227,7 @@ export function attachAuth(req, res, next) {
   const tokens = extractRequestTokens(req);
 
   for (const token of tokens) {
-    if (!token || revokedTokens.has(token)) continue;
+    if (!token || isTokenRevoked(db, token)) continue;
     try {
       const row = db.prepare(`
         SELECT u.id, u.username, u.name, u.title, u.role, u.can_view_cost, u.can_view_finance, u.permissions_json
@@ -349,16 +382,7 @@ router.post('/auth/logout', (req, res) => {
   const db = getDb();
   const tokens = extractRequestTokens(req);
   for (const token of tokens) {
-    revokedTokens.add(token);
-    if (revokedTokens.size > 5000) {
-      const oldest = revokedTokens.values().next().value;
-      if (oldest) revokedTokens.delete(oldest);
-    }
-    try {
-      db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
-    } catch {
-      // 무시
-    }
+    revokeToken(db, token);
   }
   clearAuthCookie(req, res);
   res.json({ ok: true });
