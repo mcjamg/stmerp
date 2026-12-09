@@ -41,30 +41,173 @@ const stampUpload = multer({
   }),
 });
 
+const AUTH_COOKIE_NAME = 'hvac_erp_token';
+const AUTH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const AUTH_TOKEN_SECRET = crypto
+  .createHash('sha256')
+  .update(process.env.ERP_AUTH_SECRET || process.env.SESSION_SECRET || 'hvac-erp::auth-token-secret::v1::2026')
+  .digest();
+const revokedTokens = new Set();
+
+function passwordFingerprint(passwordHash) {
+  return crypto.createHash('sha256').update(String(passwordHash || '')).digest('hex').slice(0, 12);
+}
+
+function signAuthToken(user) {
+  const payloadObj = {
+    v: 1,
+    uid: Number(user.id),
+    u: String(user.username || ''),
+    ph: passwordFingerprint(user.password_hash),
+    exp: Date.now() + AUTH_TTL_MS,
+    jti: crypto.randomBytes(8).toString('hex'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(payloadB64).digest('base64url');
+  return `erp1.${payloadB64}.${sig}`;
+}
+
+function verifySignedAuthToken(token) {
+  if (!token || typeof token !== 'string' || !token.startsWith('erp1.')) return null;
+  if (revokedTokens.has(token)) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, payloadB64, sig] = parts;
+  if (!payloadB64 || !sig) return null;
+  try {
+    const expected = crypto.createHmac('sha256', AUTH_TOKEN_SECRET).update(payloadB64).digest('base64url');
+    const a = Buffer.from(sig, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+    if (!payload || payload.v !== 1 || !Number.isFinite(payload.exp) || payload.exp <= Date.now()) {
+      return null;
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader) {
+  const map = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return map;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (!k) continue;
+    try {
+      map[k] = decodeURIComponent(v);
+    } catch {
+      map[k] = v;
+    }
+  }
+  return map;
+}
+
+function extractRequestToken(req) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader) {
+    const m = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (m && m[1]) return m[1].trim();
+  }
+  const customHeader = String(req.headers['x-erp-token'] || '').trim();
+  if (customHeader) return customHeader;
+  const queryToken = typeof req.query?.token === 'string' ? req.query.token.trim() : '';
+  if (queryToken) return queryToken;
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies[AUTH_COOKIE_NAME]) return cookies[AUTH_COOKIE_NAME].trim();
+  return '';
+}
+
+function isHttpsRequest(req) {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function setAuthCookie(req, res, token) {
+  const maxAge = Math.floor(AUTH_TTL_MS / 1000);
+  const parts = [
+    `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAge}`,
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (isHttpsRequest(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearAuthCookie(req, res) {
+  const parts = [
+    `${AUTH_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    'SameSite=Lax',
+  ];
+  if (isHttpsRequest(req)) parts.push('Secure');
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function hydrateRequestUser(db, req, row) {
+  const { password_hash: _ph, ...safeRow } = row;
+  req.user = { ...safeRow, permissions_detail: parseUserPerms(safeRow) };
+  req.user.permissions = db.prepare('SELECT * FROM user_entity_permissions WHERE user_id = ?').all(safeRow.id);
+}
+
 export function attachAuth(req, res, next) {
   const db = getDb();
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : (req.query.token || '');
+  const token = extractRequestToken(req);
 
-  if (token) {
+  if (token && !revokedTokens.has(token)) {
     const row = db.prepare(`
       SELECT u.id, u.username, u.name, u.title, u.role, u.can_view_cost, u.can_view_finance, u.permissions_json
       FROM sessions s
       JOIN users u ON u.id = s.user_id
-      WHERE s.token = ? AND s.expires_at > datetime('now','localtime') AND u.is_active = 1
+      WHERE s.token = ?
+        AND (s.expires_at > datetime('now','localtime') OR s.expires_at > datetime('now'))
+        AND u.is_active = 1
     `).get(token);
     if (row) {
-      req.user = { ...row, permissions_detail: parseUserPerms(row) };
-      req.user.permissions = db.prepare('SELECT * FROM user_entity_permissions WHERE user_id = ?').all(row.id);
+      hydrateRequestUser(db, req, row);
       return next();
+    }
+
+    // 멀티 인스턴스·컨테이너 재시작·임시 디스크 환경에서도 서명 토큰으로 세션 자동 검증/복원
+    const signed = verifySignedAuthToken(token);
+    if (signed) {
+      let userRow = db.prepare(`
+        SELECT id, username, name, title, role, can_view_cost, can_view_finance, permissions_json, password_hash
+        FROM users
+        WHERE id = ? AND LOWER(username) = LOWER(?) AND is_active = 1
+      `).get(signed.uid, signed.u);
+      if (!userRow && signed.u) {
+        userRow = db.prepare(`
+          SELECT id, username, name, title, role, can_view_cost, can_view_finance, permissions_json, password_hash
+          FROM users
+          WHERE LOWER(username) = LOWER(?) AND is_active = 1
+        `).get(signed.u);
+      }
+      if (userRow && (!signed.ph || passwordFingerprint(userRow.password_hash) === signed.ph)) {
+        try {
+          db.prepare(`INSERT OR IGNORE INTO sessions (token, user_id, expires_at) VALUES (?, ?, datetime('now','localtime','+30 days'))`).run(token, userRow.id);
+        } catch {
+          // 읽기전용/일시적 잠금 환경에서도 인증 유지
+        }
+        hydrateRequestUser(db, req, userRow);
+        return next();
+      }
     }
   }
   // 로컬/CLI 편의: X-ERP-CLI: 1 또는 미로그인 시 기본 관리자 세션 없는 경우 read-only/admin fallback 제어
   if (req.headers['x-erp-cli'] === '1') {
     const admin = db.prepare("SELECT id, username, name, title, role, can_view_cost, can_view_finance, permissions_json FROM users WHERE role='admin' LIMIT 1").get();
     if (admin) {
-      req.user = { ...admin, permissions_detail: parseUserPerms(admin) };
-      req.user.permissions = db.prepare('SELECT * FROM user_entity_permissions WHERE user_id = ?').all(admin.id);
+      hydrateRequestUser(db, req, admin);
     }
   }
   next();
@@ -103,14 +246,20 @@ export function canUserViewFinance(user, entityId) {
 // ===== 인증 (로그인 / 로그아웃 / 내 정보) =====
 router.post('/auth/login', (req, res) => {
   const db = getDb();
-  const { username, password } = req.body || {};
-  if (!username || !password) return res.status(400).json({ error: '아이디와 비밀번호를 입력하세요.' });
-  const user = db.prepare('SELECT * FROM users WHERE username = ? AND is_active = 1').get(username);
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!rawUsername || !password) return res.status(400).json({ error: '아이디와 비밀번호를 입력하세요.' });
+  const user = db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?) AND is_active = 1').get(rawUsername);
   if (!user || !verifyPassword(password, user.password_hash)) {
     return res.status(401).json({ error: '아이디 또는 비밀번호가 일치하지 않습니다.' });
   }
-  const token = crypto.randomBytes(32).toString('hex');
-  db.prepare(`INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, datetime('now','localtime','+30 days'))`).run(token, user.id);
+  const token = signAuthToken(user);
+  try {
+    db.prepare(`INSERT OR REPLACE INTO sessions (token, user_id, expires_at) VALUES (?, ?, datetime('now','localtime','+30 days'))`).run(token, user.id);
+  } catch (err) {
+    console.warn('[HVAC ERP] sessions 테이블 저장 경고(서명 토큰으로 계속 진행):', err.message);
+  }
+  setAuthCookie(req, res, token);
   const permissions = db.prepare('SELECT * FROM user_entity_permissions WHERE user_id = ?').all(user.id);
   res.json({
     token,
@@ -130,9 +279,20 @@ router.post('/auth/login', (req, res) => {
 
 router.post('/auth/logout', (req, res) => {
   const db = getDb();
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+  const token = extractRequestToken(req);
+  if (token) {
+    revokedTokens.add(token);
+    if (revokedTokens.size > 5000) {
+      const oldest = revokedTokens.values().next().value;
+      if (oldest) revokedTokens.delete(oldest);
+    }
+    try {
+      db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    } catch {
+      // 무시
+    }
+  }
+  clearAuthCookie(req, res);
   res.json({ ok: true });
 });
 

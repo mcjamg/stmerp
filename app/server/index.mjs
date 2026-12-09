@@ -20,8 +20,17 @@ export function createApp() {
   const initialDemo = getDemoStatus(db, { forceSync: true });
 
   const app = express();
-  app.use(cors());
+  app.set('trust proxy', 1);
+  app.use(cors({
+    origin: true,
+    credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-ERP-Token', 'X-ERP-CLI'],
+  }));
   app.use(express.json({ limit: '15mb' }));
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    next();
+  });
   app.use(attachAuth);
 
   // 업로드 파일(도면·영수증·계약서·직인) 정적 서빙 (데모 만료 시 차단)

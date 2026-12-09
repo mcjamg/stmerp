@@ -6,9 +6,6 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const APP_ROOT = path.resolve(__dirname, '..');
 export const DATA_DIR = path.join(APP_ROOT, 'data');
-export const UPLOADS_DIR = process.env.ERP_UPLOADS_DIR || path.join(DATA_DIR, 'uploads');
-export const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
-export const DB_PATH = process.env.ERP_DB_PATH || path.join(DATA_DIR, 'erp.db');
 
 function ensureDir(dir) {
   if (!fs.existsSync(dir)) {
@@ -16,7 +13,41 @@ function ensureDir(dir) {
   }
 }
 
+function resolveWritableDir(preferredDir, fallbackDir) {
+  try {
+    ensureDir(preferredDir);
+    return preferredDir;
+  } catch (err) {
+    console.warn(`[HVAC ERP] 경로 생성 실패(${preferredDir}), 기본 경로로 전환: ${fallbackDir}`, err.message);
+    ensureDir(fallbackDir);
+    return fallbackDir;
+  }
+}
+
+function resolveDbPath() {
+  const fallback = path.join(DATA_DIR, 'erp.db');
+  const preferred = process.env.ERP_DB_PATH || fallback;
+  try {
+    ensureDir(path.dirname(preferred));
+    return preferred;
+  } catch (err) {
+    console.warn(`[HVAC ERP] DB 경로 생성 실패(${preferred}), 기본 경로로 전환: ${fallback}`, err.message);
+    ensureDir(DATA_DIR);
+    return fallback;
+  }
+}
+
 ensureDir(DATA_DIR);
+export const DB_PATH = resolveDbPath();
+export const UPLOADS_DIR = resolveWritableDir(
+  process.env.ERP_UPLOADS_DIR || path.join(DATA_DIR, 'uploads'),
+  path.join(DATA_DIR, 'uploads')
+);
+export const BACKUPS_DIR = resolveWritableDir(
+  process.env.ERP_BACKUPS_DIR || path.join(path.dirname(DB_PATH), 'backups'),
+  path.join(DATA_DIR, 'backups')
+);
+
 ensureDir(path.join(UPLOADS_DIR, 'drawings'));
 ensureDir(path.join(UPLOADS_DIR, 'receipts'));
 ensureDir(path.join(UPLOADS_DIR, 'contracts'));
