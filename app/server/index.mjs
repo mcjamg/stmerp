@@ -48,10 +48,30 @@ export function createApp() {
       ok: true,
       service: 'hvac-erp',
       timestamp: new Date().toISOString(),
+      redirectTarget: process.env.ERP_REDIRECT_URL ? String(process.env.ERP_REDIRECT_URL).trim() : null,
       demo: getDemoStatus(db),
       config: getSystemConfig(),
     });
   });
+
+  // Render 등 무료 웹 주소 접속자를 사무실 PC 서버(Tailscale Funnel / Cloudflare Tunnel)로 자동 연결
+  const rawRedirectUrl = String(process.env.ERP_REDIRECT_URL || '').trim().replace(/\/+$/, '');
+  if (/^https?:\/\/[^/\s]+/i.test(rawRedirectUrl)) {
+    let targetHost = '';
+    try {
+      targetHost = new URL(rawRedirectUrl).host.toLowerCase();
+    } catch {
+      targetHost = '';
+    }
+    app.use((req, res, next) => {
+      if (req.path === '/api/health') return next();
+      const reqHost = String(req.get('host') || '').toLowerCase();
+      if (targetHost && reqHost === targetHost) return next();
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.redirect(302, `${rawRedirectUrl}${req.originalUrl === '/' ? '' : req.originalUrl}`);
+    });
+  }
+
   app.get('/api/demo/status', (req, res) => {
     res.json(getDemoStatus(db));
   });
