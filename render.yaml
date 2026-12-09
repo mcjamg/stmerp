@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: hvac-erp-web
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: 3000
+      - key: HOST
+        value: 0.0.0.0
+      - key: ERP_DB_PATH
+        value: /var/data/erp.db
+      - key: ERP_UPLOADS_DIR
+        value: /var/data/uploads
+    disk:
+      name: hvac-erp-data
+      mountPath: /var/data
+      sizeGB: 5

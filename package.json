@@ -1,0 +1,19 @@
+{
+  "name": "hvac-erp-web-deploy",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "시스템에어컨 업무용 웹 ERP 배포판 (사용기간 무제한 · 1개 사업자 전용)",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node app/server/index.mjs"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "exceljs": "^4.4.0",
+    "express": "^5.1.0",
+    "multer": "^2.0.1"
+  }
+}
