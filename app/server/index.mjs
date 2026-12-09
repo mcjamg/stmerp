@@ -20,7 +20,7 @@ export function createApp() {
   const initialDemo = getDemoStatus(db, { forceSync: true });
 
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', true);
   app.use(cors({
     origin: true,
     credentials: true,
@@ -80,11 +80,15 @@ export function createApp() {
       setHeaders: (res, filePath) => {
         if (filePath.endsWith('index.html')) {
           res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Expires', '0');
         }
       },
     }));
     app.get(/^(?!\/api\/|\/uploads\/).*/, (req, res) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }

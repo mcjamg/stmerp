@@ -46,8 +46,8 @@ export const DEFAULT_STAFF_PERMS = {
   settings_manage: false,
 };
 
-export function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString('hex');
+export function hashPassword(password, fixedSalt = null) {
+  const salt = fixedSalt || crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${hash}`;
 }
@@ -192,9 +192,9 @@ export function seedDatabase(db = getDb(), { includeDefaultEntities = true } = {
       INSERT INTO users (username, password_hash, name, title, phone, role, can_view_cost, can_view_finance, permissions_json)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const uAdmin = insUser.run('admin', hashPassword('admin1234'), '대표 관리자', '대표', '010-0000-0000', 'admin', 1, 1, JSON.stringify(DEFAULT_ADMIN_PERMS));
-    const uStaff1 = insUser.run('staff1', hashPassword('staff1234'), '김대리', '대리', '010-1111-1111', 'staff', 0, 0, JSON.stringify(DEFAULT_STAFF_PERMS));
-    const uStaff2 = insUser.run('staff2', hashPassword('staff1234'), '이주임', '주임', '010-2222-2222', 'staff', 0, 0, JSON.stringify(DEFAULT_STAFF_PERMS));
+    const uAdmin = insUser.run('admin', hashPassword('admin1234', 'hvac-seed-salt-admin-v1'), '대표 관리자', '대표', '010-0000-0000', 'admin', 1, 1, JSON.stringify(DEFAULT_ADMIN_PERMS));
+    const uStaff1 = insUser.run('staff1', hashPassword('staff1234', 'hvac-seed-salt-staff1-v1'), '김대리', '대리', '010-1111-1111', 'staff', 0, 0, JSON.stringify(DEFAULT_STAFF_PERMS));
+    const uStaff2 = insUser.run('staff2', hashPassword('staff1234', 'hvac-seed-salt-staff2-v1'), '이주임', '주임', '010-2222-2222', 'staff', 0, 0, JSON.stringify(DEFAULT_STAFF_PERMS));
 
     const entities = db.prepare('SELECT id FROM business_entities').all();
     const insPerm = db.prepare(`

@@ -61,6 +61,7 @@ let _db = null;
 export function getDb() {
   if (_db) return _db;
   _db = new DatabaseSync(DB_PATH);
+  _db.exec('PRAGMA busy_timeout = 5000;');
   _db.exec('PRAGMA journal_mode = WAL;');
   _db.exec('PRAGMA foreign_keys = ON;');
   initSchema(_db);
@@ -665,6 +666,7 @@ export function initSchema(db) {
   };
 
   ensureColumn('users', 'permissions_json', "TEXT NOT NULL DEFAULT '{}'");
+  ensureColumn('users', 'password_changed_at', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn('sites', 'project_name', "TEXT DEFAULT ''");
   ensureColumn('sites', 'manager_name', "TEXT DEFAULT ''");
   ensureColumn('sites', 'subcontractor_name', "TEXT DEFAULT ''");
